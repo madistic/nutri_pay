@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useContext } from "react";
+import React, { useState, useEffect, useContext, useCallback } from "react";
 import {
   doc,
   getDoc,
   updateDoc,
   setDoc,
   serverTimestamp,
+  onSnapshot,
 } from "firebase/firestore";
 import AppContext from "../../contexts/AppContext";
 import {
@@ -18,6 +19,7 @@ import {
   Loader2,
   Palette,
   Shield,
+  Trophy,
 } from "lucide-react";
 
 const ProfilePage = ({ showCustomModal }) => {
@@ -26,8 +28,8 @@ const ProfilePage = ({ showCustomModal }) => {
     userId,
     isAuthenticated,
     userPlan,
-    totalTokensUsed,
-    maxTokens,
+    totalTokensUsed: contextTokensUsed, // This might be from auth/context (fallback)
+    totalTokens: contextTotalTokens,   // Possibly pre-calculated total from context (fallback)
   } = useContext(AppContext);
 
   const [userData, setUserData] = useState({
@@ -45,85 +47,146 @@ const ProfilePage = ({ showCustomModal }) => {
     localStorage.getItem("themeColor") || "#ffffff"
   );
 
-  // --------------------- FETCH USER PROFILE ---------------------
+  // Firestore-synced values
+  const [maxTokens, setMaxTokens] = useState(50000); // Base from plan
+  const [challengesTokenCredits, setChallengesTokenCredits] = useState(0);
+  const [totalTokensUsed, setTotalTokensUsed] = useState(0);
+  const [totalTokens, setTotalTokens] = useState(50000); // max + challenges
+  const [remainingTokens, setRemainingTokens] = useState(50000);
+
+  // Plan-based base tokens mapping
+  const PLAN_MAX_TOKENS = {
+    "Free": 50000,
+    "Premium": 250000,
+    "Royal": 500000, // Adjust as per your plans
+    // Add more plans if needed
+  };
+
+  // ==========================================================
+  // Recalculate and update totalTokens + remainingTokens in Firestore
+  // ==========================================================
+  const syncTokenCalculations = useCallback(async () => {
+    if (!db || !userId) return;
+
+    const calculatedTotalTokens = maxTokens + challengesTokenCredits;
+    const calculatedRemaining = calculatedTotalTokens - totalTokensUsed;
+
+    try {
+      const userDocRef = doc(db, `users/${userId}`);
+      await updateDoc(userDocRef, {
+        totalTokens: calculatedTotalTokens,
+        remainingTokens: calculatedRemaining,
+        remainingTokensLastUpdated: serverTimestamp(),
+      });
+
+      // Update local state for immediate UI reflection
+      setTotalTokens(calculatedTotalTokens);
+      setRemainingTokens(calculatedRemaining);
+    } catch (error) {
+      console.error("Error syncing token calculations:", error);
+    }
+  }, [db, userId, maxTokens, challengesTokenCredits, totalTokensUsed]);
+
+  // ==========================================================
+  // Initial fetch + initialization
+  // ==========================================================
   useEffect(() => {
     if (!db || !userId || !isAuthenticated) return;
 
-    const fetchUserProfile = async () => {
+    const userDocRef = doc(db, `users/${userId}`);
+
+    const unsubscribe = onSnapshot(userDocRef, async (docSnap) => {
       try {
-        const userDocRef = doc(db, `users/${userId}`);
-        const userDocSnap = await getDoc(userDocRef);
+        let data = docSnap.data() || {};
 
-        if (userDocSnap.exists()) {
-          const data = userDocSnap.data();
+        // Determine base max tokens: from Firestore > context > plan mapping > default
+        let baseMaxTokens = data.maxTokens ||
+                           contextTotalTokens ||
+                           PLAN_MAX_TOKENS[userPlan] ||
+                           50000;
 
-          // Initialize token info if missing
-          if (!data.totalTokens || !data.tokensUsed || !data.plan) {
-            const totalTokens = maxTokens || 50000;
-            const tokensUsed = totalTokensUsed || 0;
-            const remainingTokens = totalTokens - tokensUsed;
+        // Read values with fallbacks
+        const fetchedMaxTokens = baseMaxTokens;
+        const fetchedChallengesCredits = data.challengesTokenCredits ?? 0;
+        const fetchedTokensUsed = data.totalTokensUsed ?? contextTokensUsed ?? 0;
 
-            await updateDoc(userDocRef, {
-              totalTokens,
-              tokensUsed,
-              remainingTokens,
-              plan: userPlan || "Free",
-              createdAt: data.createdAt || serverTimestamp(),
-            });
-          }
+        const fetchedName = data.displayName || data.name || "";
+        const fetchedEmail = data.email || "";
+        const fetchedPhone = data.phone || "";
+        const fetchedCity = data.city || "";
+        const fetchedCreatedAt = data.createdAt?.toDate() || null;
 
-          setUserData({
-            name: data.displayName || data.name || "",
-            email: data.email || "",
-            phone: data.phone || "",
-            city: data.city || "",
-            createdAt: data.createdAt?.toDate
-              ? data.createdAt.toDate()
-              : null,
-          });
-          setTempData({
-            name: data.displayName || data.name || "",
-            phone: data.phone || "",
-            city: data.city || "",
-          });
-        } else {
-          // If user doc doesn't exist, create it with defaults
-          const totalTokens = maxTokens || 50000;
-          const tokensUsed = totalTokensUsed || 0;
-          const remainingTokens = totalTokens - tokensUsed;
+        // Update local state
+        setMaxTokens(fetchedMaxTokens);
+        setChallengesTokenCredits(fetchedChallengesCredits);
+        setTotalTokensUsed(fetchedTokensUsed);
+
+        // Calculate derived values
+        const calcTotalTokens = fetchedMaxTokens + fetchedChallengesCredits;
+        const calcRemaining = calcTotalTokens - fetchedTokensUsed;
+
+        setTotalTokens(calcTotalTokens);
+        setRemainingTokens(calcRemaining);
+
+        setUserData({
+          name: fetchedName,
+          email: fetchedEmail,
+          phone: fetchedPhone,
+          city: fetchedCity,
+          createdAt: fetchedCreatedAt,
+        });
+
+        setTempData({
+          name: fetchedName,
+          phone: fetchedPhone,
+          city: fetchedCity,
+        });
+
+        // === FIRST-TIME INITIALIZATION OR MIGRATION ===
+        if (!docSnap.exists() || 
+            data.maxTokens === undefined || 
+            data.challengesTokenCredits === undefined ||
+            data.totalTokens === undefined) {
 
           await setDoc(userDocRef, {
-            name: "",
-            email: "",
-            phone: "",
-            city: "",
+            name: fetchedName,
+            email: fetchedEmail,
+            phone: fetchedPhone,
+            city: fetchedCity,
             plan: userPlan || "Free",
-            totalTokens,
-            tokensUsed,
-            remainingTokens,
+            maxTokens: baseMaxTokens,
+            challengesTokenCredits: 0,
+            totalTokensUsed: 0,
+            totalTokens: baseMaxTokens,
+            remainingTokens: baseMaxTokens,
             createdAt: serverTimestamp(),
-          });
-
-          setUserData({
-            name: "",
-            email: "",
-            phone: "",
-            city: "",
-            createdAt: null,
-          });
+          }, { merge: true });
         }
+
+        // Ensure plan-based maxTokens is up-to-date (e.g., user upgraded)
+        if (data.maxTokens !== baseMaxTokens) {
+          await updateDoc(userDocRef, { maxTokens: baseMaxTokens });
+        }
+
       } catch (error) {
-        console.error("Error fetching profile:", error);
-        showCustomModal("Failed to load profile data.");
+        console.error("Error in snapshot listener:", error);
+        showCustomModal("Failed to sync profile data.");
       } finally {
         setIsLoading(false);
       }
-    };
+    });
 
-    fetchUserProfile();
-  }, [db, userId, isAuthenticated, showCustomModal, totalTokensUsed, maxTokens, userPlan]);
+    return () => unsubscribe();
+  }, [db, userId, isAuthenticated, contextTotalTokens, contextTokensUsed, userPlan, showCustomModal]);
 
-  // --------------------- HANDLERS ---------------------
+  // Sync totalTokens & remainingTokens whenever relevant values change
+  useEffect(() => {
+    syncTokenCalculations();
+  }, [syncTokenCalculations]);
+
+  // ==========================================================
+  // Handlers
+  // ==========================================================
   const handleEditToggle = () => {
     setIsEditing(!isEditing);
     if (!isEditing) {
@@ -146,18 +209,10 @@ const ProfilePage = ({ showCustomModal }) => {
 
     try {
       const userDocRef = doc(db, `users/${userId}`);
-      const totalTokens = maxTokens || 50000;
-      const tokensUsed = totalTokensUsed || 0;
-      const remainingTokens = totalTokens - tokensUsed;
-
       await updateDoc(userDocRef, {
         name: tempData.name,
         phone: tempData.phone,
         city: tempData.city,
-        totalTokens,
-        tokensUsed,
-        remainingTokens,
-        plan: userPlan || "Free",
         updatedAt: serverTimestamp(),
       });
 
@@ -184,7 +239,9 @@ const ProfilePage = ({ showCustomModal }) => {
     localStorage.setItem("themeColor", color);
   };
 
-  // --------------------- LOADING ---------------------
+  // ==========================================================
+  // Loading
+  // ==========================================================
   if (isLoading) {
     return (
       <div className="flex items-center justify-center min-h-[400px] bg-gray-100">
@@ -193,10 +250,14 @@ const ProfilePage = ({ showCustomModal }) => {
     );
   }
 
-  // --------------------- TOKEN CALCULATION ---------------------
-  const tokenPercentage = (totalTokensUsed / maxTokens) * 100;
+  // ==========================================================
+  // Calculations for UI
+  // ==========================================================
+  const tokenPercentage = totalTokens > 0 ? (totalTokensUsed / totalTokens) * 100 : 0;
 
-  // --------------------- UI RENDER ---------------------
+  // ==========================================================
+  // Render
+  // ==========================================================
   return (
     <div
       className="min-h-screen py-10 px-4 font-inter transition-all duration-500"
@@ -226,8 +287,8 @@ const ProfilePage = ({ showCustomModal }) => {
           />
         </div>
 
-        {/* Profile Info Card */}
-        <div className="bg-white border border-gray-200 rounded-2xl shadow-md p-6 transition">
+        {/* Personal Information */}
+        <div className="bg-white border border-gray-200 rounded-2xl shadow-md p-6">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-2xl font-semibold flex items-center gap-2 text-gray-800">
               <User className="w-5 h-5 text-blue-500" />
@@ -244,18 +305,24 @@ const ProfilePage = ({ showCustomModal }) => {
           </div>
 
           <div className="space-y-5 text-gray-700">
-            {/* Membership Plan */}
-            <div className="flex items-center gap-3">
-              <Shield className="w-5 h-5 text-blue-500" />
+             <div className="flex items-center gap-3">
+              <User className="w-5 h-5 text-blue-500" />
               <div className="flex-1">
-                <p className="text-xs text-gray-400 uppercase">
-                  Membership Plan
-                </p>
-                <p className="text-sm font-semibold">{userPlan}</p>
+                <p className="text-xs text-gray-400 uppercase">Name</p>
+                {isEditing ? (
+                  <input
+                    type="text"
+                    name="name"
+                    value={tempData.name || ""}
+                    onChange={handleInputChange}
+                    className="w-full p-2 mt-1 rounded-md border border-gray-300 focus:ring-2 focus:ring-blue-400 outline-none"
+                  />
+                ) : (
+                  <p className="text-sm font-semibold">{userData.name || "Not set"}</p>
+                )}
               </div>
             </div>
 
-            {/* Email */}
             <div className="flex items-center gap-3">
               <Mail className="w-5 h-5 text-blue-500" />
               <div className="flex-1">
@@ -264,29 +331,7 @@ const ProfilePage = ({ showCustomModal }) => {
               </div>
             </div>
 
-            {/* Name */}
-            <div className="flex items-center gap-3">
-              <User className="w-5 h-5 text-blue-500" />
-              <div className="flex-1">
-                <p className="text-xs text-gray-400 uppercase">Name</p>
-                {isEditing ? (
-                  <input
-                    type="text"
-                    name="name"
-                    value={tempData.name}
-                    onChange={handleInputChange}
-                    className="w-full p-2 mt-1 rounded-md border border-gray-300 focus:ring-2 focus:ring-blue-400 outline-none"
-                  />
-                ) : (
-                  <p className="text-sm font-semibold">
-                    {userData.name || "Not set"}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {/* Phone */}
-            <div className="flex items-center gap-3">
+             <div className="flex items-center gap-3">
               <Phone className="w-5 h-5 text-blue-500" />
               <div className="flex-1">
                 <p className="text-xs text-gray-400 uppercase">Phone</p>
@@ -294,19 +339,30 @@ const ProfilePage = ({ showCustomModal }) => {
                   <input
                     type="tel"
                     name="phone"
-                    value={tempData.phone}
+                    value={tempData.phone || ""}
                     onChange={handleInputChange}
                     className="w-full p-2 mt-1 rounded-md border border-gray-300 focus:ring-2 focus:ring-blue-400 outline-none"
                   />
                 ) : (
-                  <p className="text-sm font-semibold">
-                    {userData.phone || "Not set"}
-                  </p>
+                  <p className="text-sm font-semibold">{userData.phone || "Not set"}</p>
                 )}
               </div>
             </div>
 
-            {/* City */}
+            <div className="flex items-center gap-3">
+              <Shield className="w-5 h-5 text-blue-500" />
+              <div className="flex-1">
+                <p className="text-xs text-gray-400 uppercase">Membership Plan</p>
+                <p className="text-sm font-semibold">{userPlan || "Free"}</p>
+              </div>
+            </div>
+
+            
+           
+
+
+          
+
             <div className="flex items-center gap-3">
               <MapPin className="w-5 h-5 text-blue-500" />
               <div className="flex-1">
@@ -315,19 +371,16 @@ const ProfilePage = ({ showCustomModal }) => {
                   <input
                     type="text"
                     name="city"
-                    value={tempData.city}
+                    value={tempData.city || ""}
                     onChange={handleInputChange}
                     className="w-full p-2 mt-1 rounded-md border border-gray-300 focus:ring-2 focus:ring-blue-400 outline-none"
                   />
                 ) : (
-                  <p className="text-sm font-semibold">
-                    {userData.city || "Not set"}
-                  </p>
+                  <p className="text-sm font-semibold">{userData.city || "Not set"}</p>
                 )}
               </div>
             </div>
 
-            {/* Save / Cancel Buttons */}
             {isEditing && (
               <div className="flex gap-3 pt-3">
                 <button
@@ -335,11 +388,7 @@ const ProfilePage = ({ showCustomModal }) => {
                   disabled={isSaving}
                   className="flex-1 bg-blue-600 text-white py-2 px-4 rounded-md hover:bg-blue-700 transition flex items-center justify-center gap-2"
                 >
-                  {isSaving ? (
-                    <Loader2 className="animate-spin w-4 h-4" />
-                  ) : (
-                    <Save className="w-4 h-4" />
-                  )}
+                  {isSaving ? <Loader2 className="animate-spin w-4 h-4" /> : <Save className="w-4 h-4" />}
                   Save Changes
                 </button>
                 <button
@@ -353,25 +402,37 @@ const ProfilePage = ({ showCustomModal }) => {
           </div>
         </div>
 
-        {/* Usage Stats */}
+        {/* Challenge Credits Earned */}
         <div className="bg-white border border-gray-200 rounded-2xl shadow-md p-6 text-center space-y-6">
           <h2 className="text-2xl font-semibold flex items-center justify-center gap-2 text-gray-800">
-            <Award className="w-5 h-5 text-yellow-500" />
+            <Trophy className="w-5 h-5 text-amber-500" />
+            Tokens Earned from Challenges
+          </h2>
+          <p className="text-4xl font-extrabold text-amber-600">
+            {challengesTokenCredits.toLocaleString()}
+          </p>
+          <p className="text-sm text-gray-500">
+            Bonus AI credits awarded for completing challenges
+          </p>
+        </div>
+
+        {/* AI Usage Stats */}
+        <div className="bg-white border border-gray-200 rounded-2xl shadow-md p-6 text-center space-y-6">
+          <h2 className="text-2xl font-semibold flex items-center justify-center gap-2 text-gray-800">
+            <Award className="w-5 h-5 text-blue-500" />
             AI Usage Stats
           </h2>
 
           <div className="space-y-4">
             <div className="relative w-full h-4 bg-gray-200 rounded-full overflow-hidden">
               <div
-                className="absolute top-0 left-0 h-full bg-gradient-to-r from-blue-400 via-indigo-500 to-purple-600"
-                style={{
-                  width: `${Math.min(tokenPercentage, 100)}%`,
-                }}
-              ></div>
+                className="absolute top-0 left-0 h-full bg-gradient-to-r from-blue-400 via-indigo-500 to-purple-600 transition-all duration-700"
+                style={{ width: `${Math.min(tokenPercentage, 100)}%` }}
+              />
             </div>
 
             <p className="text-4xl font-extrabold text-blue-600">
-              {totalTokensUsed.toLocaleString()} / {maxTokens.toLocaleString()}
+              {totalTokensUsed.toLocaleString()} / {totalTokens.toLocaleString()}
             </p>
             <p className="text-sm text-gray-500">Total AI Credits Used</p>
 
@@ -386,7 +447,7 @@ const ProfilePage = ({ showCustomModal }) => {
           </div>
 
           <p className="text-xs text-gray-500">
-            Credits represent your AI activity.
+            Credits represent your AI generation activity.
           </p>
         </div>
       </div>
